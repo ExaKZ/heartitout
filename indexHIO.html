@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HeartITOut - Accessibility Prototype</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Font Awesome -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    
+    <!-- Babel -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+        /* Animation for the "Focus" ring simulating VoiceOver */
+        .voiceover-focus {
+            outline: 4px solid #000;
+            outline-offset: -4px;
+            animation: pulse-border 2s infinite;
+        }
+        @keyframes pulse-border {
+            0% { outline-color: #000; }
+            50% { outline-color: #444; }
+            100% { outline-color: #000; }
+        }
+    </style>
+</head>
+<body class="bg-gray-100 h-screen overflow-hidden">
+    <div id="root" class="h-full"></div>
+
+    <script type="text/babel">
+        const { useState, useRef, useEffect } = React;
+        const { createRoot } = ReactDOM;
+
+        // --- Icons Component ---
+        const Icon = ({ name, size = 24, className = "" }) => {
+            const map = {
+                camera: "fa-camera",
+                heart: "fa-heart",
+                messageCircle: "fa-comment",
+                share2: "fa-share-nodes",
+                home: "fa-house",
+                plusSquare: "fa-square-plus",
+                user: "fa-user",
+                volume2: "fa-volume-high",
+                play: "fa-play",
+                pause: "fa-pause",
+                loader2: "fa-spinner fa-spin",
+                x: "fa-xmark",
+                mic: "fa-microphone",
+                globe: "fa-earth-asia",
+                userGroup: "fa-user-group",
+                tv: "fa-tv",
+                book: "fa-book-open",
+                eye: "fa-eye",
+                cog: "fa-gear",
+                check: "fa-check",
+                blind: "fa-person-walking-with-cane",
+                send: "fa-paper-plane"
+            };
+            return <i className={`fa-solid ${map[name] || name} ${className}`} style={{ fontSize: size + 'px' }}></i>;
+        };
+
+        // --- Utility: Image Resizer (Performance Fix) ---
+        const resizeImage = (base64Str, maxWidth = 800) => {
+            return new Promise((resolve) => {
+                let img = new Image();
+                img.src = base64Str;
+                img.onload = () => {
+                    let canvas = document.createElement('canvas');
+                    let width = img.width;
+                    let height = img.height;
+                    
+                    if (width > maxWidth) {
+                        height *= maxWidth / width;
+                        width = maxWidth;
+                    }
+                    
+                    canvas.width = width;
+                    canvas.height = height;
+                    let ctx = canvas.getContext('2d');
+                    ctx.drawImage(img, 0, 0, width, height);
+                    resolve(canvas.toDataURL('image/jpeg', 0.7));
+                };
+            });
+        };
+
+        // --- Utility: PCM to WAV ---
+        const pcmToWav = (pcmData, sampleRate = 24000) => {
+            const buffer = new ArrayBuffer(44 + pcmData.byteLength);
+            const view = new DataView(buffer);
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + pcmData.byteLength, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, 1, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeString(view, 36, 'data');
+            view.setUint32(40, pcmData.byteLength, true);
+            const pcmArray = new Uint8Array(pcmData);
+            const targetArray = new Uint8Array(buffer, 44);
+            targetArray.set(pcmArray);
+            return new Blob([buffer], { type: 'audio/wav' });
+        };
+
+        const writeString = (view, offset, string) => {
+            for (let i = 0; i < string.length; i++) {
+                view.setUint8(offset + i, string.charCodeAt(i));
+            }
+        };
+
+        // --- System Voice (VoiceOver Simulation) ---
+        const speakSystemMessage = (text, onEndCallback = null) => {
+            window.speechSynthesis.cancel();
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.rate = 1.2;
+            utterance.pitch = 1;
+            const voices = window.speechSynthesis.getVoices();
+            const systemVoice = voices.find(v => v.name.includes('Samantha') || v.name.includes('Google US English'));
+            if (systemVoice) utterance.voice = systemVoice;
+            
+            if (onEndCallback) {
+                utterance.onend = onEndCallback;
+            }
+
+            window.speechSynthesis.speak(utterance);
+        };
+
+        // --- API Logic ---
+        const GeminiService = {
+            generateDescriptionAndEmotion: async (base64Image, friendCaption, apiKey, language, style) => {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+                
+                let langInstruction = "";
+                let styleInstruction = "";
+
+                if (language === 'ms') {
+                    langInstruction = "in **Bahasa Melayu (Malaysia)**. Use **Bahasa Baku**. Avoid slang.";
+                } else {
+                    langInstruction = "in **English**.";
+                }
+
+                if (style === 'broadcaster') {
+                    styleInstruction = `
+                        Style: **News Anchor / Broadcaster**.
+                        Content: Report on the image as if it were a news story.
+                        **CRITICAL:** Incorporate the user's caption: "${friendCaption}" into the report context.
+                    `;
+                } else if (style === 'concise') {
+                    styleInstruction = `
+                        Style: **Concise Observer**.
+                        Content: Summarize the image in **ONE sentence**.
+                        **CRITICAL:** Briefly mention the caption "${friendCaption}" if it helps explain the image.
+                        Constraints: Max 20 words.
+                    `;
+                } else { 
+                    styleInstruction = `
+                        Style: **Descriptive Visual Narrator**.
+                        Content: Describe the environment and details.
+                        **CRITICAL:** Start by reading the user's caption: "${friendCaption}", then describe the visual details that relate to it.
+                        Constraints: **EXACTLY 3 SENTENCES.** Clear and precise.
+                    `;
+                }
+
+                const prompt = `
+                Analyze this image for a visually impaired user on a social media app.
+                CONTEXT: The user uploaded this image with the specific caption: "${friendCaption}".
+                
+                1. Generate a text description ${langInstruction} based on the style below.
+                ${styleInstruction}
+                2. Determine the single best emotional tone to read this in (e.g., "warm", "peaceful", "informative", "sympathetic", "urgent").
+                
+                Output ONLY valid JSON:
+                { "caption": "string", "emotion": "string" }
+                `;
+
+                const payload = {
+                    contents: [{
+                        parts: [
+                            { text: prompt },
+                            { inlineData: { mimeType: "image/jpeg", data: base64Image } }
+                        ]
+                    }],
+                    generationConfig: { responseMimeType: "application/json" }
+                };
+
+                try {
+                    const response = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    const data = await response.json();
+                    
+                    // Specific Error Handling for User Feedback
+                    if (!response.ok) {
+                        if (response.status === 400 && data.error && data.error.message.includes("API key")) {
+                            throw new Error("INVALID_KEY");
+                        }
+                        if (response.status === 429 || (data.error && data.error.message.includes("Quota"))) {
+                            throw new Error("QUOTA_EXCEEDED");
+                        }
+                        throw new Error(`API Error: ${data.error ? data.error.message : response.statusText}`);
+                    }
+
+                    if (!data.candidates || data.candidates.length === 0) throw new Error("AI response blocked or empty.");
+                    
+                    let jsonText = data.candidates[0].content.parts[0].text;
+                    jsonText = jsonText.replace(/```json/g, '').replace(/```/g, '').trim();
+                    return JSON.parse(jsonText);
+                } catch (error) {
+                    console.error("Vision API Error", error);
+                    throw error;
+                }
+            },
+
+            generateSpeech: async (text, emotion, apiKey, language, gender, style) => {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`;
+                
+                let roleInstruction = "";
+                if (style === 'broadcaster') roleInstruction = "Roleplay as a professional **News Anchor**.";
+                else if (style === 'concise') roleInstruction = "Roleplay as a direct **Observer**.";
+                else roleInstruction = "Roleplay as a friendly **Narrator**.";
+
+                let ttsPrompt = "";
+                if (language === 'ms') {
+                    ttsPrompt = `${roleInstruction} Read the following text in Bahasa Melayu Baku (Malaysia). Do not use Indonesian accent. Emotion: ${emotion}. Text: ${text}`;
+                } else {
+                    ttsPrompt = `${roleInstruction} Read the following text in English. Emotion: ${emotion}. Text: ${text}`;
+                }
+
+                const voiceName = gender === 'male' ? "Fenrir" : "Kore";
+
+                const payload = {
+                    contents: [{ parts: [{ text: ttsPrompt }] }],
+                    generationConfig: {
+                        responseModalities: ["AUDIO"],
+                        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceName } } }
+                    }
+                };
+
+                try {
+                    const response = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    const data = await response.json();
+
+                    // Specific Error Handling
+                    if (!response.ok) {
+                         if (response.status === 400 && data.error && data.error.message.includes("API key")) {
+                            throw new Error("INVALID_KEY");
+                        }
+                        if (response.status === 429 || (data.error && data.error.message.includes("Quota"))) {
+                            throw new Error("QUOTA_EXCEEDED");
+                        }
+                        throw new Error(`TTS API Error: ${data.error ? data.error.message : response.statusText}`);
+                    }
+
+                    if (!data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data) throw new Error("No audio data received.");
+
+                    const base64Audio = data.candidates[0].content.parts[0].inlineData.data;
+                    const binaryString = window.atob(base64Audio);
+                    const len = binaryString.length;
+                    const bytes = new Uint8Array(len);
+                    for (let i = 0; i < len; i++) {
+                        bytes[i] = binaryString.charCodeAt(i);
+                    }
+                    return pcmToWav(bytes.buffer);
+                } catch (error) {
+                    console.error("TTS API Error", error);
+                    throw error;
+                }
+            }
+        };
+
+        // --- Components ---
+
+        const Post = ({ post, settings, onAnalyze }) => {
+            const [isFocused, setIsFocused] = useState(false);
+            const [isPlaying, setIsPlaying] = useState(false);
+            const [isLoading, setIsLoading] = useState(false);
+            const audioRef = useRef(null);
+            const postRef = useRef(null); 
+
+            useEffect(() => {
+                if (post.audioBlob) {
+                    const url = URL.createObjectURL(post.audioBlob);
+                    audioRef.current = new Audio(url);
+                    audioRef.current.onended = () => setIsPlaying(false);
+                    audioRef.current.onplay = () => setIsPlaying(true);
+
+                    if (isLoading) {
+                        setIsLoading(false);
+                        speakSystemMessage("Image finished generating.", () => {
+                             if (audioRef.current) {
+                                audioRef.current.play().catch(e => console.log("Autoplay prevented:", e));
+                             }
+                        });
+                    }
+
+                    return () => URL.revokeObjectURL(url);
+                }
+            }, [post.audioBlob, isLoading]);
+
+            useEffect(() => {
+                const observer = new IntersectionObserver(
+                    ([entry]) => {
+                        if (!entry.isIntersecting) {
+                            if (window.speechSynthesis.speaking) {
+                                window.speechSynthesis.cancel();
+                            }
+                            if (audioRef.current) {
+                                audioRef.current.pause();
+                                audioRef.current.currentTime = 0;
+                            }
+                            setIsPlaying(false);
+                            setIsFocused(false);
+                        }
+                    },
+                    { threshold: 0.4 } 
+                );
+
+                if (postRef.current) {
+                    observer.observe(postRef.current);
+                }
+
+                return () => {
+                    if (postRef.current) observer.unobserve(postRef.current);
+                };
+            }, []);
+
+
+            const handleFocus = () => {
+                if (isPlaying) return;
+                setIsFocused(true);
+                const announcement = `Image from ${post.username}. Caption says: ${post.caption}. Double tap to hear the AI description.`;
+                speakSystemMessage(announcement);
+            };
+
+            const handleActivate = async () => {
+                window.speechSynthesis.cancel(); 
+                setIsFocused(true);
+                
+                if (post.audioBlob) {
+                    if (audioRef.current) {
+                        audioRef.current.currentTime = 0;
+                        audioRef.current.play();
+                    }
+                } else if (post.image.startsWith('data:image')) {
+                    setIsLoading(true);
+                    speakSystemMessage("Analyzing image... please wait.");
+                    await onAnalyze(post.id, post.image, post.caption); 
+                } else {
+                    speakSystemMessage("This is a demo image. Upload a photo to test.");
+                }
+            };
+
+            return (
+                <div 
+                    ref={postRef}
+                    onClick={handleFocus}
+                    onDoubleClick={handleActivate}
+                    className={`bg-white border-b border-gray-100 pb-4 mb-2 transition-all cursor-pointer select-none ${isFocused ? 'voiceover-focus relative z-10' : ''}`}
+                    onBlur={() => setIsFocused(false)}
+                    tabIndex="0"
+                >
+                    <div className="flex items-center justify-between px-4 py-3 pointer-events-none">
+                        <div className="flex items-center gap-3">
+                            <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-yellow-400 to-pink-600 p-[2px]">
+                                <img src={post.userAvatar} alt="avatar" className="w-full h-full rounded-full border-2 border-white object-cover" />
+                            </div>
+                            <span className="font-semibold text-sm">{post.username}</span>
+                        </div>
+                    </div>
+
+                    <div className="relative aspect-square w-full bg-gray-100 overflow-hidden pointer-events-none">
+                        <img src={post.image} alt="Post content" className="w-full h-full object-cover" />
+                        
+                        {isLoading && (
+                            <div className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center text-white">
+                                <Icon name="loader2" size={48} className="animate-spin mb-2" />
+                                <span className="font-bold">Analyzing...</span>
+                            </div>
+                        )}
+                        {isPlaying && (
+                            <div className="absolute inset-0 bg-black/30 flex items-center justify-center text-white">
+                                <Icon name="volume2" size={64} className="animate-pulse" />
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="px-4 py-3 pointer-events-none">
+                        <div className="flex items-center gap-4 mb-2">
+                            <Icon name="heart" size={24} className="text-gray-800" />
+                            <Icon name="messageCircle" size={24} className="text-gray-800" />
+                            <Icon name="share2" size={24} className="text-gray-800" />
+                        </div>
+                        <div className="font-semibold text-sm">{post.likes} likes</div>
+                        <div className="text-sm text-gray-800 mt-1">
+                            <span className="font-bold mr-1">{post.username}</span>
+                            {post.caption}
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const SimulatePage = ({ onPost, onCancel }) => {
+            const [selectedFile, setSelectedFile] = useState(null);
+            const [preview, setPreview] = useState(null);
+            const [caption, setCaption] = useState("");
+            const fileInputRef = useRef(null);
+
+            const handleFile = (e) => {
+                const file = e.target.files[0];
+                if (file) {
+                    setSelectedFile(file);
+                    const reader = new FileReader();
+                    reader.onload = (ev) => setPreview(ev.target.result);
+                    reader.readAsDataURL(file);
+                }
+            };
+
+            const handleSubmit = () => {
+                if (!preview) return;
+                onPost(preview, caption || "No caption");
+            };
+
+            return (
+                <div className="p-4 h-full flex flex-col">
+                    <h2 className="text-xl font-bold mb-4 flex items-center gap-2">
+                        <Icon name="plusSquare" /> Simulate Friend Post
+                    </h2>
+                    
+                    {!preview ? (
+                        <div 
+                            onClick={() => fileInputRef.current.click()}
+                            className="flex-1 border-2 border-dashed border-gray-300 rounded-xl flex flex-col items-center justify-center cursor-pointer hover:bg-gray-50 transition-colors"
+                        >
+                            <Icon name="camera" size={48} className="text-gray-400 mb-2" />
+                            <p className="text-gray-500 font-medium">Select a Photo</p>
+                            <input type="file" ref={fileInputRef} className="hidden" accept="image/*" onChange={handleFile} />
+                        </div>
+                    ) : (
+                        <div className="flex flex-col h-full gap-4">
+                            <div className="relative w-full aspect-square bg-black rounded-lg overflow-hidden shadow-md">
+                                <img src={preview} alt="Preview" className="w-full h-full object-contain" />
+                                <button 
+                                    onClick={() => {setPreview(null); setSelectedFile(null);}}
+                                    className="absolute top-2 right-2 bg-black/50 p-2 rounded-full text-white hover:bg-black/70"
+                                >
+                                    <Icon name="x" size={20} />
+                                </button>
+                            </div>
+
+                            <div>
+                                <label className="block text-sm font-bold text-gray-700 mb-2">Write a Caption</label>
+                                <textarea 
+                                    className="w-full p-3 border border-gray-300 rounded-lg focus:border-black outline-none resize-none"
+                                    rows="3"
+                                    placeholder="What's on your mind?"
+                                    value={caption}
+                                    onChange={(e) => setCaption(e.target.value)}
+                                ></textarea>
+                            </div>
+
+                            <button 
+                                onClick={handleSubmit}
+                                className="w-full py-3 bg-blue-600 text-white rounded-lg font-bold shadow-lg hover:bg-blue-700 flex items-center justify-center gap-2"
+                            >
+                                <Icon name="send" size={18} /> Post to Feed
+                            </button>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const SettingsPage = ({ settings, setSettings }) => {
+            return (
+                <div className="p-4 pb-24">
+                    <h2 className="text-xl font-bold mb-6 flex items-center gap-2">
+                        <Icon name="cog" /> Accessibility Settings
+                    </h2>
+                    <div className="mb-6">
+                        <label className="block text-sm font-bold text-gray-700 mb-2">Gemini API Key</label>
+                        <input 
+                            type="password" 
+                            value={settings.apiKey}
+                            onChange={(e) => setSettings({...settings, apiKey: e.target.value})}
+                            placeholder="Paste API Key here"
+                            className="w-full p-3 rounded-lg border border-gray-300 focus:border-black outline-none bg-white"
+                        />
+                    </div>
+                    {/* ... other settings same as before ... */}
+                    <div className="mb-6">
+                        <label className="block text-sm font-bold text-gray-700 mb-2">Description Style</label>
+                        <div className="grid grid-cols-1 gap-2">
+                            {[
+                                {id: 'storyteller', label: 'Storyteller', desc: 'Detailed, 3 sentences.'},
+                                {id: 'broadcaster', label: 'Broadcaster', desc: 'News headline style.'},
+                                {id: 'concise', label: 'Concise', desc: 'Fast, 1 sentence summary.'}
+                            ].map((mode) => (
+                                <button 
+                                    key={mode.id}
+                                    onClick={() => setSettings({...settings, style: mode.id})}
+                                    className={`p-3 rounded-lg border text-left flex items-center justify-between ${settings.style === mode.id ? 'bg-blue-50 border-blue-500 ring-1 ring-blue-500' : 'bg-white border-gray-200'}`}
+                                >
+                                    <div><div className="font-bold text-sm">{mode.label}</div><div className="text-xs text-gray-500">{mode.desc}</div></div>
+                                    {settings.style === mode.id && <Icon name="check" className="text-blue-500" size={16} />}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                    <div className="flex gap-2 mb-6">
+                         <button onClick={() => setSettings({...settings, language: 'ms'})} className={`flex-1 p-3 rounded-lg font-bold text-sm border ${settings.language === 'ms' ? 'bg-black text-white' : 'bg-white'}`}>BM</button>
+                         <button onClick={() => setSettings({...settings, language: 'en'})} className={`flex-1 p-3 rounded-lg font-bold text-sm border ${settings.language === 'en' ? 'bg-black text-white' : 'bg-white'}`}>EN</button>
+                    </div>
+                    <div className="flex gap-2">
+                         <button onClick={() => setSettings({...settings, gender: 'female'})} className={`flex-1 p-3 rounded-lg font-bold text-sm border ${settings.gender === 'female' ? 'bg-pink-50 text-pink-700 border-pink-200' : 'bg-white'}`}>Female</button>
+                         <button onClick={() => setSettings({...settings, gender: 'male'})} className={`flex-1 p-3 rounded-lg font-bold text-sm border ${settings.gender === 'male' ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-white'}`}>Male</button>
+                    </div>
+                </div>
+            );
+        };
+
+        const App = () => {
+            const [settings, setSettings] = useState({ apiKey: '', language: 'ms', gender: 'female', style: 'storyteller' });
+            const [activeTab, setActiveTab] = useState('home');
+            const [posts, setPosts] = useState([
+                {
+                    id: 1,
+                    username: 'system_demo',
+                    userAvatar: 'https://i.pravatar.cc/150?img=12',
+                    image: 'https://images.unsplash.com/photo-1542206395-9feb3edaa68d?auto=format&fit=crop&w=800&q=80',
+                    likes: '999',
+                    caption: "A beautiful sunset to end the day.",
+                    audioBlob: null
+                }
+            ]);
+
+            const handleCreatePost = (image, caption) => {
+                const newPost = {
+                    id: Date.now(),
+                    username: 'friend_user',
+                    userAvatar: 'https://i.pravatar.cc/150?img=5',
+                    image: image,
+                    likes: 0,
+                    caption: caption,
+                    audioBlob: null
+                };
+                setPosts([newPost, ...posts]);
+                setActiveTab('home');
+                speakSystemMessage("New photo uploaded by friend with caption. Check feed.");
+            };
+
+            const handleAnalyzePost = async (postId, fullBase64, friendCaption) => {
+                if (!settings.apiKey) {
+                    speakSystemMessage("API Key missing. Please go to settings.");
+                    setActiveTab('settings');
+                    return;
+                }
+                
+                // --- Reset Error State for UI (if any) ---
+                setPosts(prev => prev.map(p => p.id === postId ? { ...p, audioBlob: null } : p));
+
+                try {
+                    // Resize Image BEFORE processing (Fix for Slowness)
+                    const resizedBase64 = await resizeImage(fullBase64);
+                    // Extract just the data part
+                    const base64Data = resizedBase64.split(',')[1];
+                    
+                    const { caption, emotion } = await GeminiService.generateDescriptionAndEmotion(base64Data, friendCaption, settings.apiKey, settings.language, settings.style);
+                    const audioBlob = await GeminiService.generateSpeech(caption, emotion, settings.apiKey, settings.language, settings.gender, settings.style);
+                    setPosts(prev => prev.map(p => p.id === postId ? { ...p, audioBlob } : p));
+                } catch (error) {
+                    // --- Specific Error Messages for Blind Users ---
+                    console.error("Analysis Failed:", error);
+                    
+                    if (error.message === "INVALID_KEY") {
+                        speakSystemMessage("API Key is invalid. Please check your settings.");
+                    } else if (error.message === "QUOTA_EXCEEDED") {
+                        speakSystemMessage("System is busy. Please wait a minute before trying again.");
+                    } else {
+                        speakSystemMessage("Sorry, I couldn't describe that image. Please try again later.");
+                    }
+                    
+                    // Stop the loading spinner
+                    setPosts(prev => prev.map(p => p.id === postId ? { ...p, audioBlob: null } : p));
+                }
+            };
+
+            return (
+                <div className="max-w-md mx-auto bg-white h-screen flex flex-col overflow-hidden shadow-2xl border-x border-gray-200 font-sans">
+                    <header className="flex items-center justify-between px-4 py-3 border-b border-gray-100 bg-white z-10">
+                        <h1 className="text-2xl font-bold bg-gradient-to-r from-purple-600 to-orange-500 bg-clip-text text-transparent italic font-serif">HeartITOut</h1>
+                        <div className="flex gap-4"><Icon name="blind" className="text-gray-800" /></div>
+                    </header>
+                    <main className="flex-1 overflow-y-auto bg-gray-50 pb-20">
+                        {activeTab === 'home' && (
+                            <div className="flex flex-col">
+                                {posts.length === 1 && (
+                                    <div className="p-4 bg-yellow-50 text-yellow-800 text-sm mb-2 border-b border-yellow-100">
+                                        <p className="font-bold mb-1">Accessibility Mode Active</p>
+                                        <p>1. <strong>Click</strong> a post to hear "VoiceOver".</p>
+                                        <p>2. <strong>Double-Click</strong> to generate & hear description.</p>
+                                    </div>
+                                )}
+                                {posts.map(post => <Post key={post.id} post={post} settings={settings} onAnalyze={handleAnalyzePost} />)}
+                            </div>
+                        )}
+                        {activeTab === 'simulate' && <SimulatePage onPost={handleCreatePost} />}
+                        {activeTab === 'settings' && <SettingsPage settings={settings} setSettings={setSettings} />}
+                    </main>
+                    <nav className="bg-white border-t border-gray-200 px-6 py-3 flex justify-between items-center z-10 fixed bottom-0 w-full max-w-md">
+                        <button onClick={() => setActiveTab('home')} className={`flex flex-col items-center gap-1 transition-transform active:scale-90 ${activeTab === 'home' ? 'text-black' : 'text-gray-400'}`}>
+                            <Icon name="home" size={24} /><span className="text-[10px] font-bold">Feed</span>
+                        </button>
+                        <button onClick={() => setActiveTab('simulate')} className={`flex flex-col items-center gap-1 transition-transform active:scale-90 ${activeTab === 'simulate' ? 'text-blue-600' : 'text-gray-400 hover:text-blue-500'}`}>
+                            <Icon name="plusSquare" size={24} /><span className="text-[10px] font-bold">Simulate Friend</span>
+                        </button>
+                        <button onClick={() => setActiveTab('settings')} className={`flex flex-col items-center gap-1 transition-transform active:scale-90 ${activeTab === 'settings' ? 'text-black' : 'text-gray-400'}`}>
+                            <Icon name="cog" size={24} /><span className="text-[10px] font-bold">Settings</span>
+                        </button>
+                    </nav>
+                </div>
+            );
+        };
+        const root = createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
